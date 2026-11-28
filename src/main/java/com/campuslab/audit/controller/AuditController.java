@@ -1,12 +1,16 @@
 package com.campuslab.audit.controller;
 
 import com.campuslab.audit.dto.AuditEntryResponseDTO;
+import com.campuslab.audit.dto.StockAuditEntryResponseDTO;
 import com.campuslab.audit.model.AuditEntry;
+import com.campuslab.audit.model.StockAuditEntry;
 import com.campuslab.audit.repository.AuditEntryRepository;
 import com.campuslab.audit.repository.AuditEntrySpecifications;
+import com.campuslab.audit.repository.StockAuditEntryRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.format.annotation.DateTimeFormat;
@@ -32,6 +36,24 @@ import java.util.TreeMap;
 public class AuditController {
 
     private final AuditEntryRepository repository;
+    private final StockAuditEntryRepository stockRepository;
+
+    /**
+     * GET /api/audit/stock?recursoId=
+     * Historial de cambios de stock/cupo del catalogo (topico
+     * catalog.stock.events), del mas reciente al mas antiguo.
+     */
+    @GetMapping("/stock")
+    public ResponseEntity<Page<StockAuditEntryResponseDTO>> historialDeStock(
+            @RequestParam(required = false) Long recursoId,
+            @PageableDefault(sort = "eventTimestamp", direction = Sort.Direction.DESC)
+            Pageable pageable) {
+
+        Page<StockAuditEntry> pagina = recursoId != null
+                ? stockRepository.findByRecursoId(recursoId, pageable)
+                : stockRepository.findAll(pageable);
+        return ResponseEntity.ok(pagina.map(StockAuditEntryResponseDTO::fromEntity));
+    }
 
     /**
      * GET /api/audit/reservas/{reservaId}

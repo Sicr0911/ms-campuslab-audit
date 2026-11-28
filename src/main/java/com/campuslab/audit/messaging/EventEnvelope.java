@@ -2,20 +2,23 @@ package com.campuslab.audit.messaging;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 
 import java.time.Instant;
 
 /**
- * Sobre comun de evento publicado por bookings a Kafka (topico bookings.events),
- * con el mismo formato que el resto de los productores del proyecto.
+ * Sobre comun de los eventos de Kafka del proyecto (bookings.events y
+ * catalog.stock.events). El payload se deja como JsonNode y EventParser lo
+ * convierte al DTO tipado de cada topico.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record EventEnvelope(
-        String type,
-        String eventId,
-        Instant timestamp,
+        @NotBlank String type,
+        @NotBlank String eventId,
+        @NotNull Instant timestamp,
         String traceId,
         String correlationId,
-        JsonNode payload
+        @NotNull JsonNode payload
 ) {
 }

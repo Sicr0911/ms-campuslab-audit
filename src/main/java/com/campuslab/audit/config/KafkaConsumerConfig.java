@@ -1,79 +1,105 @@
 package com.campuslab.audit.config;
 
-import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.common.serialization.StringDeserializer;
+import com.campuslab.audit.messaging.EventoInvalidoException;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.config.TopicConfig;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
-import org.springframework.kafka.core.*;
-import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.config.TopicBuilder;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
-import org.springframework.util.backoff.FixedBackOff;
-
-import java.util.HashMap;
-import java.util.Map;
+import org.springframework.kafka.support.ExponentialBackOffWithMaxRetries;
 
 /**
- * Configura el consumidor de bookings.events con reintentos acotados y envio
- * a la dead-letter topic propia de este servicio (bookings.events.audit-svc.DLT,
- * ya declarada en infra/kafka) cuando un mensaje falla tras agotar los
- * reintentos - asi un evento con payload corrupto no bloquea el consumo del
- * resto del topico ni queda reintentandose para siempre.
+ * Manejo de errores y topicos auxiliares de los consumidores de audit.
+ *
+ * El cliente consumidor (bootstrap servers, group-id, deserializers,
+ * auto-offset-reset, concurrencia, ack-mode...) lo arma Spring Boot a partir
+ * de spring.kafka.* en application.yml; Boot tambien conecta automaticamente
+ * el {@link DefaultErrorHandler} de abajo al container factory.
+ *
+ * Estrategia ante un mensaje que falla:
+ * <ol>
+ *   <li>{@link EventoInvalidoException} (JSON roto, contrato incumplido): no
+ *       se reintenta, reintentar no lo arregla.</li>
+ *   <li>Otros errores (ej. Oracle caido): hasta 3 reintentos con backoff
+ *       exponencial 1 s, 2 s, 4 s, registrando cada intento en el log.</li>
+ *   <li>Agotados los reintentos, el mensaje se publica en la dead-letter
+ *       topic del topico y consumer group, ej. bookings.events.audit-svc.DLT,
+ *       con headers kafka_dlt-* (topico/particion/offset original y la
+ *       excepcion). El consumo del resto del topico continua.</li>
+ * </ol>
  */
 @Configuration
+@Slf4j
 public class KafkaConsumerConfig {
 
-    @Value("${spring.kafka.bootstrap-servers}")
-    private String bootstrapServers;
-
-    @Value("${spring.kafka.consumer.group-id}")
-    private String groupId;
-
     @Bean
-    public ConsumerFactory<String, String> consumerFactory() {
-        Map<String, Object> props = new HashMap<>();
-        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
-        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
-        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
-        return new DefaultKafkaConsumerFactory<>(props);
+    public DefaultErrorHandler kafkaErrorHandler(KafkaTemplate<?, ?> kafkaTemplate,
+                                                 @Value("${spring.kafka.consumer.group-id}") String groupId,
+                                                 @Value("${campuslab.kafka.retry.max-attempts:3}") int maxReintentos,
+                                                 @Value("${campuslab.kafka.retry.initial-interval-ms:1000}") long intervaloInicial) {
+
+        // Particion -1: Kafka elige la particion de la DLT, asi no depende de
+        // que la DLT tenga tantas particiones como el topico original.
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(kafkaTemplate,
+                (record, ex) -> new TopicPartition(dltDe(record.topic(), groupId), -1));
+
+        ExponentialBackOffWithMaxRetries backOff = new ExponentialBackOffWithMaxRetries(maxReintentos);
+        backOff.setInitialInterval(intervaloInicial);
+        backOff.setMultiplier(2.0);
+        backOff.setMaxInterval(10_000L);
+
+        DefaultErrorHandler handler = new DefaultErrorHandler(recoverer, backOff);
+        handler.addNotRetryableExceptions(EventoInvalidoException.class);
+        handler.setRetryListeners((record, ex, intento) ->
+                log.warn("Reintento {}/{} de {}-{}@{} (key={}): {}", intento, maxReintentos,
+                        record.topic(), record.partition(), record.offset(), record.key(), causaRaiz(ex)));
+        return handler;
     }
 
-    // No es un @Bean a proposito: si se expone como ProducerFactory<String,String>
-    // en el contexto, choca con el KafkaTemplate<Object,Object> que Spring Boot
-    // autoconfigura por defecto (error de tipos genericos al inyectarlo). Como
-    // solo lo necesita la dead-letter recoverer de abajo, alcanza con un metodo
-    // normal.
-    private ProducerFactory<String, String> dltProducerFactory() {
-        Map<String, Object> props = new HashMap<>();
-        props.put(org.apache.kafka.clients.producer.ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        props.put(org.apache.kafka.clients.producer.ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
-                org.apache.kafka.common.serialization.StringSerializer.class);
-        props.put(org.apache.kafka.clients.producer.ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
-                org.apache.kafka.common.serialization.StringSerializer.class);
-        return new DefaultKafkaProducerFactory<>(props);
+    // ---- Dead-letter topics propias de este consumer group ----
+    // Se declaran aqui (y en infra/kafka) para que existan antes del primer
+    // fallo. Retencion larga: hay que poder revisarlas y reprocesarlas.
+
+    @Bean
+    public NewTopic bookingsEventsDlt(@Value("${campuslab.kafka.topics.bookings-events}") String topico,
+                                      @Value("${spring.kafka.consumer.group-id}") String groupId,
+                                      @Value("${campuslab.kafka.dlt.replicas:3}") short replicas,
+                                      @Value("${campuslab.kafka.dlt.retention-ms:1209600000}") long retencion) {
+        return dlt(dltDe(topico, groupId), replicas, retencion);
     }
 
     @Bean
-    public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory) {
+    public NewTopic catalogStockEventsDlt(@Value("${campuslab.kafka.topics.catalog-stock-events}") String topico,
+                                          @Value("${spring.kafka.consumer.group-id}") String groupId,
+                                          @Value("${campuslab.kafka.dlt.replicas:3}") short replicas,
+                                          @Value("${campuslab.kafka.dlt.retention-ms:1209600000}") long retencion) {
+        return dlt(dltDe(topico, groupId), replicas, retencion);
+    }
 
-        KafkaTemplate<String, String> dltTemplate = new KafkaTemplate<>(dltProducerFactory());
-        // record.topic() + ".audit-svc.DLT" -> bookings.events.audit-svc.DLT
-        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(dltTemplate,
-                (record, ex) -> new org.apache.kafka.common.TopicPartition(
-                        record.topic() + ".audit-svc.DLT", record.partition()));
+    private static NewTopic dlt(String nombre, short replicas, long retencion) {
+        return TopicBuilder.name(nombre)
+                .partitions(1)
+                .replicas(replicas)
+                .config(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_DELETE)
+                .config(TopicConfig.RETENTION_MS_CONFIG, String.valueOf(retencion))
+                .build();
+    }
 
-        // 3 reintentos con 2s de espera antes de mandar a la DLT.
-        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, new FixedBackOff(2000L, 3L));
+    static String dltDe(String topico, String groupId) {
+        return topico + "." + groupId + ".DLT";
+    }
 
-        ConcurrentKafkaListenerContainerFactory<String, String> factory = new ConcurrentKafkaListenerContainerFactory<>();
-        factory.setConsumerFactory(consumerFactory);
-        factory.setCommonErrorHandler(errorHandler);
-        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
-        return factory;
+    private static String causaRaiz(Throwable ex) {
+        Throwable actual = ex;
+        while (actual.getCause() != null && actual.getCause() != actual) {
+            actual = actual.getCause();
+        }
+        return actual.getClass().getSimpleName() + ": " + actual.getMessage();
     }
 }
