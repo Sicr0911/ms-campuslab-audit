@@ -42,15 +42,53 @@ spring:
     oauth2:
       resourceserver:
         jwt:
-          issuer-uri: ${AUTH_ISSUER_URI:http://localhost:8080/realms/campuslab}
+          issuer-uri: ${AUTH_ISSUER_URI:https://login.microsoftonline.com/c75374e8-15d8-446b-8c6c-291120e0c761/v2.0}
 
-  # Broker externo (mismo cluster Kafka de infra/kafka que usa bookings como
-  # productor). group-id "audit-svc" coincide con el sufijo de la dead-letter
-  # topic propia de este servicio (bookings.events.audit-svc.DLT).
+  # Cliente Kafka (mismo cluster de infra/kafka). Con el compose local:
+  #   KAFKA_BOOTSTRAP_SERVERS=localhost:29092,localhost:29093,localhost:29094
   kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:34.201.119.90:9092}
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:100.26.47.196:9092}
+    client-id: ms-campuslab-audit
     consumer:
+      # Consumer group propio: audit recibe TODOS los eventos de
+      # bookings.events y catalog.stock.events, independiente de report
+      # (report-svc), que lee bookings.events por su cuenta (fan-out). Dentro
+      # del grupo, las particiones se reparten entre los hilos/instancias de
+      # audit (balanceo de carga). El nombre es tambien el sufijo de sus DLT.
       group-id: audit-svc
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # El JSON se convierte y valida en EventParser: un mensaje corrupto se
+      # registra con contexto y va a la DLT sin trabar al consumidor.
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # Un grupo nuevo lee el historial retenido desde el inicio.
+      auto-offset-reset: earliest
+      # El offset lo confirma el container despues de procesar (ack-mode).
+      enable-auto-commit: false
+      max-poll-records: 50
+      properties:
+        # Rebalanceo incremental: agregar/quitar una instancia no detiene a las demas.
+        partition.assignment.strategy: org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+        session.timeout.ms: 45000
+        heartbeat.interval.ms: 3000
+        max.poll.interval.ms: 300000
+    # Productor usado solo para reenviar mensajes fallidos a la DLT (el
+    # valor original se reenvia tal cual, como String).
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 5000
+    listener:
+      # Confirma el offset de cada mensaje apenas se procesa (o se manda a la DLT).
+      ack-mode: record
+      # 3 consumidores por listener = 3 particiones de cada topico.
+      concurrency: ${KAFKA_LISTENER_CONCURRENCY:3}
+      # Si el topico todavia no existe, el listener espera en vez de fallar.
+      missing-topics-fatal: false
+    admin:
+      fail-fast: false
 
 management:
   endpoints:
@@ -66,6 +104,20 @@ management:
     # este realmente caido.
     kafka:
       enabled: false
+
+campuslab:
+  kafka:
+    topics:
+      bookings-events: bookings.events
+      catalog-stock-events: catalog.stock.events
+    # Reintentos ante errores transitorios antes de mandar a la DLT
+    retry:
+      max-attempts: 3
+      initial-interval-ms: 1000
+    # DLT: bookings.events.audit-svc.DLT y catalog.stock.events.audit-svc.DLT
+    dlt:
+      replicas: ${KAFKA_TOPIC_REPLICAS:3}
+      retention-ms: 1209600000   # 14 dias
 
 logging:
   level:
